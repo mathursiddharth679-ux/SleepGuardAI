@@ -1,0 +1,373 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+from scipy.spatial import distance
+import pygame
+import threading
+import time
+
+# =========================================
+# INITIALIZE PYGAME ALARM
+# =========================================
+pygame.mixer.init()
+
+def play_alarm():
+    if not pygame.mixer.music.get_busy():
+        pygame.mixer.music.load("alarm.wav")
+        pygame.mixer.music.play()
+
+def stop_alarm():
+    pygame.mixer.music.stop()
+
+# =========================================
+# INITIALIZE MEDIAPIPE FACE MESH
+# =========================================
+mp_face_mesh = mp.solutions.face_mesh
+
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
+)
+
+# =========================================
+# EYE LANDMARKS
+# =========================================
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+
+# =========================================
+# MOUTH LANDMARKS
+# =========================================
+UPPER_LIP = 13
+LOWER_LIP = 14
+
+# =========================================
+# THRESHOLDS
+# =========================================
+
+# Lower value = less sensitive
+EAR_THRESHOLD = 0.20
+
+# More frames = ignores normal blinking
+EAR_CONSEC_FRAMES = 35
+
+# Yawning sensitivity
+YAWN_THRESHOLD = 20
+
+# =========================================
+# VARIABLES
+# =========================================
+COUNTER = 0
+ALARM_ON = False
+FATIGUE_SCORE = 0
+
+prev_time = time.time()
+
+# =========================================
+# EYE ASPECT RATIO FUNCTION
+# =========================================
+def eye_aspect_ratio(eye):
+
+    A = distance.euclidean(eye[1], eye[5])
+    B = distance.euclidean(eye[2], eye[4])
+    C = distance.euclidean(eye[0], eye[3])
+
+    ear = (A + B) / (2.0 * C)
+
+    return ear
+
+# =========================================
+# MOUTH OPEN FUNCTION
+# =========================================
+def mouth_open(top, bottom):
+
+    return abs(top[1] - bottom[1])
+
+# =========================================
+# START CAMERA
+# =========================================
+cap = cv2.VideoCapture(0)
+
+print("SleepGuard AI Started...")
+
+# =========================================
+# MAIN LOOP
+# =========================================
+while True:
+
+    ret, frame = cap.read()
+
+    if not ret:
+        break
+
+    # Flip frame
+    frame = cv2.flip(frame, 1)
+
+    # Frame size
+    h, w, _ = frame.shape
+
+    # Convert to RGB
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    # Process frame
+    results = face_mesh.process(rgb_frame)
+
+    # Default values
+    status = "No Face"
+    color = (255, 255, 255)
+
+    # =========================================
+    # FACE DETECTED
+    # =========================================
+    if results.multi_face_landmarks:
+
+        for face_landmarks in results.multi_face_landmarks:
+
+            # =========================================
+            # LEFT EYE
+            # =========================================
+            left_eye = []
+
+            for idx in LEFT_EYE:
+
+                x = int(face_landmarks.landmark[idx].x * w)
+                y = int(face_landmarks.landmark[idx].y * h)
+
+                left_eye.append((x, y))
+
+                cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
+
+            # =========================================
+            # RIGHT EYE
+            # =========================================
+            right_eye = []
+
+            for idx in RIGHT_EYE:
+
+                x = int(face_landmarks.landmark[idx].x * w)
+                y = int(face_landmarks.landmark[idx].y * h)
+
+                right_eye.append((x, y))
+
+                cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
+
+            # =========================================
+            # CALCULATE EAR
+            # =========================================
+            leftEAR = eye_aspect_ratio(left_eye)
+            rightEAR = eye_aspect_ratio(right_eye)
+
+            ear = (leftEAR + rightEAR) / 2.0
+
+            # =========================================
+            # MOUTH LANDMARKS
+            # =========================================
+            top_x = int(face_landmarks.landmark[UPPER_LIP].x * w)
+            top_y = int(face_landmarks.landmark[UPPER_LIP].y * h)
+
+            bottom_x = int(face_landmarks.landmark[LOWER_LIP].x * w)
+            bottom_y = int(face_landmarks.landmark[LOWER_LIP].y * h)
+
+            cv2.circle(frame, (top_x, top_y), 3, (255, 0, 0), -1)
+            cv2.circle(frame, (bottom_x, bottom_y), 3, (255, 0, 0), -1)
+
+            mouth_distance = mouth_open(
+                (top_x, top_y),
+                (bottom_x, bottom_y)
+            )
+
+            # =========================================
+            # YAWNING DETECTION
+            # =========================================
+            if mouth_distance > YAWN_THRESHOLD:
+
+                cv2.putText(
+                    frame,
+                    "Yawning Detected!",
+                    (20, 150),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1,
+                    (0, 0, 255),
+                    2
+                )
+
+                FATIGUE_SCORE += 0.1
+
+            # =========================================
+            # DROWSINESS DETECTION
+            # =========================================
+            if ear < EAR_THRESHOLD:
+
+                COUNTER += 1
+
+                # Ignore normal blinks
+                if COUNTER >= EAR_CONSEC_FRAMES:
+
+                    cv2.putText(
+                        frame,
+                        "DROWSINESS ALERT!",
+                        (20, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        1,
+                        (0, 0, 255),
+                        3
+                    )
+
+                    FATIGUE_SCORE += 0.5
+
+                    FATIGUE_SCORE = min(FATIGUE_SCORE, 20)
+
+                    if not ALARM_ON:
+
+                        ALARM_ON = True
+
+                        alarm_thread = threading.Thread(
+                            target=play_alarm
+                        )
+
+                        alarm_thread.daemon = True
+                        alarm_thread.start()
+
+            else:
+
+                # Eyes reopened
+                COUNTER = 0
+
+                # Stop alarm
+                if ALARM_ON:
+                    stop_alarm()
+
+                ALARM_ON = False
+
+                # Recovery system
+                FATIGUE_SCORE -= 0.05
+
+                FATIGUE_SCORE = max(FATIGUE_SCORE, 0)
+
+            # =========================================
+            # FATIGUE STATUS
+            # =========================================
+            if FATIGUE_SCORE < 5:
+
+                status = "Normal"
+                color = (0, 255, 0)
+
+            elif FATIGUE_SCORE < 10:
+
+                status = "Sleepy"
+                color = (0, 255, 255)
+
+            else:
+
+                status = "Danger"
+                color = (0, 0, 255)
+
+            # =========================================
+            # DASHBOARD PANEL
+            # =========================================
+            cv2.rectangle(frame, (10, 10), (420, 260), (40, 40, 40), -1)
+
+            # =========================================
+            # DISPLAY VALUES
+            # =========================================
+            cv2.putText(
+                frame,
+                "SleepGuard AI",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (255, 255, 255),
+                2
+            )
+
+            cv2.putText(
+                frame,
+                f"EAR: {ear:.2f}",
+                (20, 90),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 255),
+                2
+            )
+
+            cv2.putText(
+                frame,
+                f"Fatigue Score: {FATIGUE_SCORE:.1f}",
+                (20, 130),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 255),
+                2
+            )
+
+            cv2.putText(
+                frame,
+                f"Status: {status}",
+                (20, 180),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                color,
+                3
+            )
+
+            cv2.putText(
+                frame,
+                f"Blink Counter: {COUNTER}",
+                (20, 220),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 255),
+                2
+            )
+
+            # =========================================
+            # FATIGUE BAR
+            # =========================================
+            bar_length = int(FATIGUE_SCORE * 15)
+
+            cv2.rectangle(
+                frame,
+                (20, 240),
+                (20 + bar_length, 255),
+                color,
+                -1
+            )
+
+    # =========================================
+    # FPS CALCULATION
+    # =========================================
+    curr_time = time.time()
+
+    fps = 1 / (curr_time - prev_time)
+
+    prev_time = curr_time
+
+    cv2.putText(
+        frame,
+        f"FPS: {int(fps)}",
+        (520, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2
+    )
+
+    # =========================================
+    # SHOW WINDOW
+    # =========================================
+    cv2.imshow("SleepGuard AI", frame)
+
+    key = cv2.waitKey(1)
+
+    # ESC to Exit
+    if key == 27:
+        break
+
+# =========================================
+# CLEANUP
+# =========================================
+cap.release()
+cv2.destroyAllWindows()
+pygame.quit()
